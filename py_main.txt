@@ -1,0 +1,532 @@
+import hashlib, os, queue, shutil, subprocess, sys, tarfile, threading, time, zipfile
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, simpledialog, ttk
+
+BLACK, PANEL, BLUE, ORANGE, TEXT = "#0a0a0a", "#151515", "#1e6fff", "#ff8c1a", "#eeeeee"
+TRASH = Path.home() / ".harchiever_trash"
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def unique(path):
+    """Return a name that does not exist yet, so nothing is ever overwritten."""
+    out, i = path, 1
+    while os.path.lexists(out):
+        out = path.with_name(f"{path.stem} ({i}){path.suffix}")
+        i += 1
+    return out
+
+
+def bad_name(name):
+    """True if a typed name is empty or tries to point outside the folder."""
+    seps = {os.sep, os.altsep} - {None}
+    return not name or name in (".", "..") or any(s in name for s in seps)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def walk_files(root):
+    for base, _, names in os.walk(root):
+        for name in names:
+            p = Path(base, name)
+            if p.is_file() and not p.is_symlink():
+                yield p
+
+
+def transfer(src, folder, move, log):
+    if src.is_dir() and not src.is_symlink():
+        if folder.resolve().is_relative_to(src.resolve()):
+            raise ValueError(f"Cannot put '{src.name}' inside itself")
+    if move and src.parent == folder:
+        return
+    dst = unique(folder / src.name)
+    if move:
+        shutil.move(str(src), str(dst))
+        log.append(("move", src, dst))
+        return
+    log.append(("made", None, dst))
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def trash(path, log=None):
+    TRASH.mkdir(exist_ok=True)
+    dst = unique(TRASH / path.name)
+    shutil.move(str(path), str(dst))
+    if log is not None:
+        log.append(("move", path, dst))
+
+
+def undo_steps(steps):
+    """Reverse one action. Steps that fail stay in the list for another try."""
+    while steps:
+        kind, old, new = steps[-1]
+        if kind == "move":
+            if os.path.lexists(old):
+                raise FileExistsError(f"Cannot restore, '{old}' already exists")
+            shutil.move(str(new), str(old))
+        elif os.path.lexists(new):
+            trash(new)
+        steps.pop()
+
+
+def compress(items, out, log):
+    kind = out.suffix.lower()
+    if kind == ".rar":
+        tool = shutil.which("rar")
+        if not tool:
+            raise RuntimeError("Creating RAR needs WinRAR 'rar' command on PATH")
+        log.append(("made", None, out))
+        subprocess.run([tool, "a", "-ep1", "--", str(out), *map(str, items)],
+                       check=True, capture_output=True)
+    elif kind == ".7z":
+        import py7zr
+        log.append(("made", None, out))
+        with py7zr.SevenZipFile(out, "w") as z:
+            for item in items:
+                add = z.writeall if item.is_dir() else z.write
+                add(item, item.name)
+    elif kind == ".zip":
+        log.append(("made", None, out))
+        with zipfile.ZipFile(out, "x", zipfile.ZIP_DEFLATED) as z:
+            for item in items:
+                for f in walk_files(item) if item.is_dir() else [item]:
+                    if f != out:
+                        z.write(f, f.relative_to(item.parent))
+    else:
+        raise ValueError("Name the archive .zip .7z or .rar")
+
+
+def extract(archive, folder, log):
+    dest = unique(folder / archive.stem)
+    kind = archive.suffix.lower()
+    log.append(("made", None, dest))
+    if kind == ".7z":
+        import py7zr
+        with py7zr.SevenZipFile(archive) as z:
+            z.extractall(dest)
+    elif kind == ".rar":
+        import rarfile
+        with rarfile.RarFile(archive) as r:
+            r.extractall(dest)
+    elif zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(dest)
+    elif not hasattr(tarfile, "data_filter"):
+        raise RuntimeError("Update Python to extract TAR files safely")
+    else:
+        with tarfile.open(archive) as t:
+            t.extractall(dest, filter="data")
+
+
+class Pane(ttk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app, self.cwd, self.history = app, Path.home(), []
+        self.sort_key, self.reverse, self.results = "name", False, None
+        top = ttk.Frame(self)
+        top.pack(fill="x")
+        ttk.Button(top, text="Back", width=6, command=self.back).pack(side="left")
+        ttk.Button(top, text="Up", width=4,
+                   command=lambda: self.go(self.cwd.parent)).pack(side="left")
+        self.path = ttk.Entry(top)
+        self.path.pack(side="left", fill="x", expand=True)
+        self.path.bind("<Return>", lambda e: self.go(Path(self.path.get()).expanduser()))
+        self.filter = tk.StringVar()
+        ttk.Entry(top, textvariable=self.filter, width=14).pack(side="right")
+        ttk.Label(top, text=" Filter ").pack(side="right")
+        self.filter.trace_add("write", lambda *a: self.refresh())
+        self.tree = ttk.Treeview(self, columns=("size", "date"), selectmode="extended")
+        for col, key, label, width in (("#0", "name", "Name", 260),
+                                       ("size", "size", "Size", 80),
+                                       ("date", "date", "Modified", 130)):
+            self.tree.heading(col, text=label, command=lambda k=key: self.sort(k))
+            self.tree.column(col, width=width, stretch=col == "#0")
+        bar = ttk.Scrollbar(self, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.tag_configure("dir", foreground=ORANGE)
+        self.tree.bind("<Double-1>", lambda e: self.open())
+        self.tree.bind("<Return>", lambda e: self.open())
+        self.tree.bind("<BackSpace>", lambda e: self.go(self.cwd.parent))
+        self.tree.bind("<Delete>", lambda e: app.delete())
+        self.tree.bind("<Control-z>", lambda e: app.undo())
+        self.tree.bind("<FocusIn>", lambda e: setattr(app, "active", self))
+        self.tree.bind("<<TreeviewSelect>>", lambda e: app.preview(self))
+
+    def go(self, path, remember=True):
+        try:
+            os.scandir(path).close()
+        except OSError as err:
+            return messagebox.showerror("Cannot open", str(err))
+        if remember and path != self.cwd:
+            self.history.append(self.cwd)
+        self.cwd, self.results = path.resolve(), None
+        self.filter.set("")
+        self.refresh()
+
+    def back(self):
+        if self.results is not None:
+            self.results = None
+            self.refresh()
+        elif self.history:
+            self.go(self.history.pop(), remember=False)
+
+    def sort(self, key):
+        self.reverse = not self.reverse if key == self.sort_key else False
+        self.sort_key = key
+        self.refresh()
+
+    def refresh(self):
+        self.master.tab(self, text=self.cwd.name or str(self.cwd))
+        self.path.delete(0, "end")
+        self.path.insert(0, str(self.cwd))
+        self.tree.delete(*self.tree.get_children())
+        rows, text = [], self.filter.get().lower()
+        try:
+            found = self.results if self.results is not None else self.cwd.iterdir()
+            for p in found:
+                hidden = p.name.startswith(".") and not self.app.hidden.get()
+                if hidden or (text and text not in p.name.lower()):
+                    continue
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                rows.append((p, p.is_dir(), st.st_size, st.st_mtime))
+        except OSError as err:
+            self.app.status.set(str(err))
+        keys = {"name": lambda r: r[0].name.lower(), "size": lambda r: r[2],
+                "date": lambda r: r[3]}
+        rows.sort(key=keys[self.sort_key], reverse=self.reverse)
+        rows.sort(key=lambda r: not r[1])
+        for p, is_dir, size, mtime in rows:
+            name = str(p.relative_to(self.cwd)) if self.results is not None else p.name
+            self.tree.insert("", "end", iid=str(p), text=name + (os.sep if is_dir else ""),
+                             values=("" if is_dir else human(size),
+                                     time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))),
+                             tags=("dir",) if is_dir else ())
+
+    def selected(self):
+        return [Path(i) for i in self.tree.selection()]
+
+    def open(self):
+        for p in self.selected()[:1]:
+            if p.is_dir():
+                self.go(p)
+            elif sys.platform == "win32":
+                os.startfile(p)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(p)])
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("HArchiver Pro")
+        self.geometry("1200x720")
+        self.configure(bg=BLACK)
+        self.style()
+        self.hidden = tk.BooleanVar()
+        self.status = tk.StringVar(value="Ready")
+        self.busy, self.marks, self.undo_stack = False, [Path.home()], []
+        tk.Label(self, text="HArchiver Pro", bg=BLACK, fg=ORANGE,
+                 font=("Segoe UI", 18, "bold")).pack(anchor="w", padx=10)
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=6)
+        actions = [("F2 Rename", "<F2>", self.rename), ("F3 Search", "<F3>", self.search),
+                   ("F4 New File", "<F4>", lambda: self.create(False)),
+                   ("F5 Copy", "<F5>", lambda: self.transfer_selected(False)),
+                   ("F6 Move", "<F6>", lambda: self.transfer_selected(True)),
+                   ("F7 New Folder", "<F7>", lambda: self.create(True)),
+                   ("F8 Delete", "<F8>", self.delete), ("Archive", None, self.archive),
+                   ("Extract", None, self.unzip), ("Bulk Rename", None, self.bulk),
+                   ("Duplicates", None, self.duplicates), ("Properties", None, self.props),
+                   ("Bookmark", "<Control-d>", self.bookmark),
+                   ("Undo", None, self.undo),
+                   ("New Tab", "<Control-t>", self.new_tab),
+                   ("Close Tab", "<Control-w>", self.close_tab)]
+        for i, (label, key, cmd) in enumerate(actions):
+            ttk.Button(bar, text=label, command=cmd).grid(row=i // 8, column=i % 8,
+                                                          sticky="ew")
+            if key:
+                self.bind(key, lambda e, c=cmd: c())
+        ttk.Checkbutton(bar, text="Hidden Files", variable=self.hidden,
+                        command=self.reload).grid(row=1, column=8)
+        self.jump = ttk.Combobox(bar, state="readonly", values=[str(Path.home())])
+        self.jump.set("Bookmarks")
+        self.jump.grid(row=0, column=8, padx=6)
+        self.jump.bind("<<ComboboxSelected>>",
+                       lambda e: self.active.go(Path(self.jump.get())))
+        split = ttk.PanedWindow(self, orient="horizontal")
+        split.pack(fill="both", expand=True, padx=6, pady=6)
+        self.books = [ttk.Notebook(split), ttk.Notebook(split)]
+        for book in self.books:
+            split.add(book, weight=1)
+            self.add_tab(book, Path.home())
+            book.bind("<ButtonRelease-1>",
+                      lambda e: self.after_idle(self.focus_tab, e.widget))
+        self.view = tk.Text(self, height=7, bg=PANEL, fg=TEXT, relief="flat", wrap="none")
+        self.view.pack(fill="x", padx=6)
+        ttk.Label(self, textvariable=self.status, foreground=ORANGE).pack(anchor="w", padx=8)
+        self.focus_tab(self.books[0])
+
+    def add_tab(self, book, folder):
+        pane = Pane(book, self)
+        pane.cwd = folder
+        book.add(pane)
+        pane.refresh()
+        return pane
+
+    def focus_tab(self, book):
+        self.active = book.nametowidget(book.select())
+        self.active.tree.focus_set()
+
+    def new_tab(self):
+        book = self.active.master
+        book.select(self.add_tab(book, self.active.cwd))
+        self.focus_tab(book)
+
+    def close_tab(self):
+        book = self.active.master
+        if len(book.tabs()) == 1:
+            return self.status.set("The last tab stays open")
+        self.active.destroy()
+        self.focus_tab(book)
+
+    def style(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure(".", background=BLACK, foreground=TEXT, fieldbackground=PANEL,
+                    bordercolor=BLUE, insertcolor=ORANGE)
+        s.configure("TButton", background=BLUE, foreground="white", padding=4)
+        s.map("TButton", background=[("active", ORANGE)], foreground=[("active", BLACK)])
+        s.configure("Treeview", background=PANEL, fieldbackground=PANEL, rowheight=24)
+        s.configure("TNotebook.Tab", background=PANEL, foreground=TEXT, padding=(10, 4))
+        s.map("TNotebook.Tab", background=[("selected", ORANGE)],
+              foreground=[("selected", BLACK)])
+        s.map("Treeview", background=[("selected", BLUE)])
+        s.configure("Treeview.Heading", background=BLACK, foreground=ORANGE)
+
+    def reload(self):
+        for book in self.books:
+            for tab in book.tabs():
+                book.nametowidget(tab).refresh()
+
+    def run(self, label, job, done=None, log=None):
+        """Run slow work in a thread; only the main thread touches the window."""
+        if self.busy:
+            return self.status.set("Please wait for the current task to finish")
+        self.busy, box = True, queue.Queue()
+        self.status.set(label + "...")
+
+        def work():
+            try:
+                box.put((True, job()))
+            except Exception as err:
+                box.put((False, err))
+
+        def poll():
+            if box.empty():
+                return self.after(100, poll)
+            ok, value = box.get()
+            self.busy = False
+            if log:
+                self.undo_stack.append(log)
+            self.status.set(label + (" finished" if ok else " failed"))
+            self.reload()
+            if not ok:
+                messagebox.showerror(label, str(value))
+            elif done:
+                done(value)
+
+        threading.Thread(target=work, daemon=True).start()
+        poll()
+
+    def preview(self, pane):
+        self.view.delete("1.0", "end")
+        sel = pane.selected()
+        self.status.set(f"{len(sel)} selected")
+        if len(sel) == 1 and sel[0].is_file():
+            try:
+                with open(sel[0], "rb") as f:
+                    data = f.read(4000)
+                text = "Binary file" if b"\0" in data else data.decode("utf-8", "replace")
+                self.view.insert("1.0", text)
+            except OSError as err:
+                self.view.insert("1.0", str(err))
+
+    def transfer_selected(self, move):
+        items = self.active.selected()
+        other = self.books[1 - self.books.index(self.active.master)]
+        target = other.nametowidget(other.select()).cwd
+        if items:
+            log = []
+            self.run("Move" if move else "Copy",
+                     lambda: [transfer(p, target, move, log) for p in items], log=log)
+
+    def delete(self):
+        items = self.active.selected()
+        if items and messagebox.askyesno("Delete", f"Send {len(items)} item(s) to trash?"):
+            log = []
+            self.run("Delete", lambda: [trash(p, log) for p in items], log=log)
+
+    def ask(self, title, prompt, initial=""):
+        return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self)
+
+    def undo(self):
+        if not self.undo_stack:
+            return self.status.set("Nothing to undo")
+        steps = self.undo_stack[-1]
+        self.run("Undo", lambda: undo_steps(steps),
+                 lambda _: self.undo_stack.remove(steps))
+
+    def safe(self, action, log):
+        try:
+            action()
+        except (OSError, ValueError) as err:
+            messagebox.showerror("HArchiver Pro", str(err))
+        if log:
+            self.undo_stack.append(log)
+        self.reload()
+
+    def create(self, folder):
+        name = self.ask("Create", "Name:")
+        if name:
+            if bad_name(name):
+                return messagebox.showerror("Create", "Invalid name")
+            p = self.active.cwd / name
+            log = []
+
+            def make():
+                p.mkdir() if folder else p.touch(exist_ok=False)
+                log.append(("made", None, p))
+            self.safe(make, log)
+
+    def rename(self):
+        for p in self.active.selected()[:1]:
+            name = self.ask("Rename", "New name:", p.name)
+            if name and name != p.name:
+                if bad_name(name):
+                    messagebox.showerror("Rename", "Invalid name")
+                elif os.path.lexists(p.with_name(name)):
+                    messagebox.showerror("Rename", "A file with that name exists")
+                else:
+                    self.rename_all([(p, p.with_name(name))])
+
+    def bulk(self):
+        items = self.active.selected()
+        if not items:
+            return
+        pattern = self.ask("Bulk Rename", "Pattern: {name} original, {n} number",
+                           "{name}_{n}")
+        if not pattern:
+            return
+        try:
+            new = [p.with_name(pattern.format(name=p.stem, n=i) + p.suffix)
+                   for i, p in enumerate(items, 1)]
+        except (KeyError, IndexError, ValueError) as err:
+            return messagebox.showerror("Bulk Rename", f"Bad pattern: {err}")
+        if len(set(new)) < len(new) or any(os.path.lexists(n) for n in new):
+            return messagebox.showerror("Bulk Rename", "Names would clash")
+        plan = "\n".join(f"{a.name} -> {b.name}" for a, b in zip(items, new))
+        if messagebox.askyesno("Bulk Rename", plan[:1500] + "\n\nRename these files?"):
+            self.rename_all(list(zip(items, new)))
+
+    def rename_all(self, pairs):
+        log = []
+
+        def job():
+            for old, new in pairs:
+                old.rename(new)
+                log.append(("move", old, new))
+        self.safe(job, log)
+
+    def archive(self):
+        items = self.active.selected()
+        name = items and self.ask("Archive", "Name ending in .zip, .7z, or .rar:",
+                                  items[0].stem + ".zip")
+        if name:
+            if bad_name(name):
+                return messagebox.showerror("Archive", "Invalid name")
+            out, log = unique(self.active.cwd / name), []
+            self.run("Compress", lambda: compress(items, out, log), log=log)
+
+    def unzip(self):
+        items, folder, log = self.active.selected(), self.active.cwd, []
+        if items:
+            self.run("Extract", lambda: [extract(p, folder, log) for p in items], log=log)
+
+    def results(self, pane, paths):
+        if not pane.winfo_exists():
+            return
+        pane.results = paths
+        pane.refresh()
+        self.status.set(f"{len(paths)} result(s). Press Back to return")
+
+    def search(self):
+        pane = self.active
+        text = self.ask("Search", "Name contains (includes subfolders):")
+        if text:
+            root = pane.cwd
+            self.run("Search",
+                     lambda: [p for p in walk_files(root) if text.lower() in p.name.lower()],
+                     lambda found: self.results(pane, found))
+
+    def duplicates(self):
+        pane = self.active
+        root = pane.cwd
+
+        def job():
+            sizes, hashes = {}, {}
+            for p in walk_files(root):
+                try:
+                    sizes.setdefault(p.stat().st_size, []).append(p)
+                except OSError:
+                    pass
+            for group in sizes.values():
+                if len(group) > 1:
+                    for p in group:
+                        try:
+                            hashes.setdefault(sha256(p), []).append(p)
+                        except OSError:
+                            pass
+            return [p for g in hashes.values() if len(g) > 1 for p in g]
+
+        self.run("Duplicate scan", job, lambda found: self.results(pane, found))
+
+    def props(self):
+        for p in self.active.selected()[:1]:
+            def job(p=p):
+                st = p.stat()
+                size = sum(f.stat().st_size for f in walk_files(p)) if p.is_dir() else st.st_size
+                info = (f"{p}\nSize: {human(size)}\nModified: {time.ctime(st.st_mtime)}"
+                        f"\nPermissions: {oct(st.st_mode)[-3:]}")
+                return info + (f"\nSHA-256: {sha256(p)}" if p.is_file() else "")
+            self.run("Properties", job, lambda s: messagebox.showinfo("Properties", s))
+
+    def bookmark(self):
+        if self.active.cwd not in self.marks:
+            self.marks.append(self.active.cwd)
+            self.jump["values"] = [str(m) for m in self.marks]
+            self.status.set("Bookmarked for this session")
+
+
+if __name__ == "__main__":
+    App().mainloop()
